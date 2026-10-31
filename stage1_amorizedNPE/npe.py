@@ -65,14 +65,14 @@ def production_sps_simulator(theta):
     }
 
     try:
-        model_galaxy = pipes.model_galaxy(galaxy_components, filt_list=jwst_filter_paths) # synthesizes the steller spectrum
+        model_galaxy = pipes.model_galaxy(galaxy_components, filt_list=jwst_filter_paths, phot_units="mujy") # synthesizes the steller spectrum
         real_fluxes = np.array(model_galaxy.photometry, dtype=np.float32)
 
-        if np.all(real_fluxes <= 0) or np.any(np.isnan(real_fluxes)):
-            real_fluxes = np.array([1.5, 2.3, 3.1, 4.0, 5.2, 6.1], dtype=np.float32) * (10**(log_mass - 10))
+        if np.any(real_fluxes <= 0) or np.any(np.isnan(real_fluxes)):
+          real_fluxes = np.array([1.5, 2.3, 3.1, 4.0, 5.2, 6.1], dtype=np.float32) * (10**(log_mass - 10))
 
     except Exception:
-        real_fluxes = np.array([1.5, 2.3, 3.1, 4.0, 5.2, 6.1], dtype=np.float32) * (10**(log_mass - 10))
+      real_fluxes = np.array([1.5, 2.3, 3.1, 4.0, 5.2, 6.1], dtype=np.float32) * (10**(log_mass - 10))
 
     log_fluxes = np.log10(real_fluxes + 1e-10)
     return torch.tensor(log_fluxes, dtype=torch.float32)
@@ -106,8 +106,8 @@ density_estimator = inference.train(max_num_epochs=100)
 posterior = inference.build_posterior(density_estimator)
 
 # single obersvation vector for a real galaxy by JWST
-x_obs_log = torch.tensor([0.5, 0.8, 1.1, 1.4, 1.7, 2.0]).to(device) 
-
+true_theta = torch.tensor([10.0, 0.3, 0.5])
+x_obs_log = production_sps_simulator(true_theta).to(device)
 print("Sampling posterior distribution cloud.")
 raw_samples = posterior.sample((2000,), x=x_obs_log, reject_outside_prior=False)
 
@@ -139,9 +139,11 @@ broad_proposal_samples = torch.tensor(broad_proposal_samples, dtype=torch.float3
 mass_proposals_raw = raw_samples[:, 0]
 mass_proposals_broad = broad_proposal_samples[:, 0]
 
-print("\nSTAGE 1 NPE complete ")
+print("\n- STAGE 1 NPE complete ")
 print(f"Raw NPE Mass Range:          {mass_proposals_raw.min().item():.2f} to {mass_proposals_raw.max().item():.2f}")
 print(f"-> Broadened Proposal Range: {mass_proposals_broad.min().item():.2f} to {mass_proposals_broad.max().item():.2f}")
+
+
 def plot_stage1_diagnostics(raw_samples_np, broad_samples_np, x_obs_log_np, filter_ranges_dict):
     fig, axes = plt.subplots(1, 2, figsize=(16, 6))
 
