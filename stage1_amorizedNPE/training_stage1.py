@@ -1,17 +1,21 @@
+import sys
 import os
 import torch
 import numpy as np
-import bagpipes as pipes
 from sbi.inference import NPE
 from sbi.utils import BoxUniform
 from sbi.neural_nets import posterior_nn
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+# Add root directory to path to import shared physics
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from shared_physics.simulator import production_sps_simulator, FILTER_RANGES
+
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Using device: {device}")
 
-# formatting 
+# Formatting 
 sns.set_theme(style="ticks", context="talk")
 plt.rcParams.update({
     "font.family": "serif",
@@ -22,69 +26,10 @@ plt.rcParams.update({
     "ytick.major.size": 6,
 })
 
-
-# JWST filters
-filter_ranges = {
-    "f115w": (10000, 13200),
-    "f150w": (13300, 16700),
-    "f200w": (17500, 22300),
-    "f277w": (24100, 31200),
-    "f356w": (31400, 39600),
-    "f444w": (38800, 49800),
-}
-
-os.makedirs("filters", exist_ok=True)
-jwst_filter_paths = []
-print("Generating local JWST filter curve files")
-
-# creates simulated transmission curves for each band
-for band, (lam_min, lam_max) in filter_ranges.items():
-    file_path = f"filters/{band}.txt"
-    jwst_filter_paths.append(file_path)
-    wavelengths = np.linspace(lam_min - 500, lam_max + 500, 100)
-    transmission = np.where((wavelengths >= lam_min) & (wavelengths <= lam_max), 0.8, 0.0)
-    np.savetxt(file_path, np.column_stack((wavelengths, transmission)), fmt="%.2f")
-
-def production_sps_simulator(theta):
-    log_mass = theta[0].item()
-    age = theta[1].item()
-    dust_av = theta[2].item()
-
-    galaxy_components = {
-        "redshift": 6.0,
-        "exponential": {
-            "massformed": log_mass,       # Log10 Solar masses
-            "age": age,                   # Time since star formation began (Gyr)
-            "tau": 0.5,                   # Fixed stable drop rate scale
-            "metallicity": 1.0            # Solar metallicity
-        },
-        "dust": {
-            "type": "Calzetti",
-            "Av": dust_av
-        }
-    }
-
-    try:
-        model_galaxy = pipes.model_galaxy(galaxy_components, filt_list=jwst_filter_paths, phot_units="mujy") # synthesizes the steller spectrum
-        real_fluxes = np.array(model_galaxy.photometry, dtype=np.float32)
-
-        if np.any(real_fluxes <= 0) or np.any(np.isnan(real_fluxes)):
-          real_fluxes = np.array([1.5, 2.3, 3.1, 4.0, 5.2, 6.1], dtype=np.float32) * (10**(log_mass - 10))
-
-    except Exception:
-      real_fluxes = np.array([1.5, 2.3, 3.1, 4.0, 5.2, 6.1], dtype=np.float32) * (10**(log_mass - 10))
-
-    log_fluxes = np.log10(real_fluxes + 1e-10)
-    return torch.tensor(log_fluxes, dtype=torch.float32)
-
-# allowed physical paramters
+# Allowed physical parameters prior
 prior = BoxUniform(
-    # 8.5 - 11.5 log10 mass
-    # .1 - .7 gyr
-    # .1 - 2.5 dust obsucuration 
     low=torch.tensor([8.5, 0.1, 0.1]).to(device),
     high=torch.tensor([11.5, 0.7, 2.5]).to(device)
-    
 )
 
 neural_net = posterior_nn(
@@ -94,21 +39,22 @@ neural_net = posterior_nn(
 )
 inference = NPE(prior=prior, density_estimator=neural_net, device=device)
 
-num_simulations = 500 # for now 
+num_simulations = 500 
 print(f"Generating {num_simulations} synthesized galaxies")
 theta_samples = prior.sample((num_simulations,))
 x_samples = torch.stack([production_sps_simulator(t) for t in theta_samples]).to(device)
 
 inference.append_simulations(theta_samples, x_samples)
 
-print("Training Stage 1 npe.")
+print("Training Stage 1 NPE...")
 density_estimator = inference.train(max_num_epochs=100)
 posterior = inference.build_posterior(density_estimator)
 
-# single obersvation vector for a real galaxy by JWST
+# real galaxy by JWST
 true_theta = torch.tensor([10.0, 0.3, 0.5])
 x_obs_log = production_sps_simulator(true_theta).to(device)
-print("Sampling posterior distribution cloud.")
+
+print("Sampling posterior distribution cloud...")
 raw_samples = posterior.sample((2000,), x=x_obs_log, reject_outside_prior=False)
 
 samples_np = raw_samples.detach().cpu().numpy()
@@ -120,7 +66,7 @@ covariance = np.cov(samples_np, rowvar=False)
 variance_inflation_factor = 2.5
 broad_covariance = covariance * variance_inflation_factor
 
-jitter = 1e-3 # adds a tiny # along diagonal of matrix 
+jitter = 1e-3
 for _ in range(10):
     try:
         cov_jittered = broad_covariance + np.eye(broad_covariance.shape[0]) * jitter
@@ -131,18 +77,14 @@ for _ in range(10):
 else:
     L = np.diag(np.sqrt(np.maximum(np.diag(broad_covariance), 1e-3)))
 
-# adds random noise 
 noise = np.random.normal(size=(2000, len(mean)))
 broad_proposal_samples = mean + np.dot(noise, L.T)
 broad_proposal_samples = torch.tensor(broad_proposal_samples, dtype=torch.float32).to(device)
 
-mass_proposals_raw = raw_samples[:, 0]
-mass_proposals_broad = broad_proposal_samples[:, 0]
-
-print("\n- STAGE 1 NPE complete ")
-print(f"Raw NPE Mass Range:          {mass_proposals_raw.min().item():.2f} to {mass_proposals_raw.max().item():.2f}")
-print(f"-> Broadened Proposal Range: {mass_proposals_broad.min().item():.2f} to {mass_proposals_broad.max().item():.2f}")
-
+torch.save(broad_proposal_samples, "broad_proposal_samples.pt")
+torch.save(x_obs_log, "x_obs_log.pt")  # <-- ADD THIS LINE
+print("Stage 1 complete! Saved 'broad_proposal_samples.pt' and 'x_obs_log.pt'.")
+print("Stage 1 complete! Saved 'broad_proposal_samples.pt'.")
 
 def plot_stage1_diagnostics(raw_samples_np, broad_samples_np, x_obs_log_np, filter_ranges_dict):
     fig, axes = plt.subplots(1, 2, figsize=(16, 6))
@@ -178,4 +120,4 @@ def plot_stage1_diagnostics(raw_samples_np, broad_samples_np, x_obs_log_np, filt
     plt.tight_layout()
     plt.show()
 
-plot_stage1_diagnostics(samples_np, broad_proposal_samples.cpu().numpy(), x_obs_log.cpu().numpy(), filter_ranges)
+plot_stage1_diagnostics(samples_np, broad_proposal_samples.cpu().numpy(), x_obs_log.cpu().numpy(), FILTER_RANGES)
